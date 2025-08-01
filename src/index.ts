@@ -13,7 +13,7 @@ import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, constan
 import { access } from 'fs/promises';
 import { join, resolve, normalize } from 'path';
 import { tmpdir, homedir } from 'os';
-import { createHash, randomBytes, pbkdf2Sync, createCipherGCM, createDecipherGCM } from 'crypto';
+import * as crypto from 'crypto';
 import { z } from 'zod';
 
 const execAsync = promisify(exec);
@@ -36,10 +36,10 @@ const HISTORY_DIR = normalize(resolve(join(homedir(), 'AppData', 'Roaming', 'cli
 const HISTORY_FILE = join(HISTORY_DIR, 'history.json');
 const MAX_HISTORY_ENTRIES = 100;
 const MONITOR_INTERVAL = 2000;
-const MAX_CONTENT_SIZE = 10 * 1024 * 1024; // 10MB limit
-const MAX_ENTRY_SIZE = 1024 * 1024; // 1MB per entry
-const RATE_LIMIT_WINDOW = 1000; // 1 second
-const MAX_OPERATIONS_PER_WINDOW = 10;
+const MAX_CONTENT_SIZE = parseInt(process.env.MAX_CONTENT_SIZE || '') || (10 * 1024 * 1024); // 10MB limit
+const MAX_ENTRY_SIZE = parseInt(process.env.MAX_ENTRY_SIZE || '') || (1024 * 1024); // 1MB per entry
+const RATE_LIMIT_WINDOW = parseInt(process.env.RATE_LIMIT_WINDOW || '') || 1000; // 1 second
+const MAX_OPERATIONS_PER_WINDOW = parseInt(process.env.MAX_OPERATIONS_PER_WINDOW || '') || 10;
 const ENCRYPTION_MASTER_KEY = process.env.CLIPBOARD_ENCRYPTION_KEY || 'default-key-change-me';
 const SALT = 'clipboard-mcp-salt'; // In production, use a random salt per installation
 
@@ -76,33 +76,29 @@ const server = new Server(
 );
 
 function deriveKey(): Buffer {
-  return pbkdf2Sync(ENCRYPTION_MASTER_KEY, SALT, 100000, 32, 'sha256');
+  return crypto.pbkdf2Sync(ENCRYPTION_MASTER_KEY, SALT, 100000, 32, 'sha256');
 }
 
 function encryptData(data: string): string {
   const key = deriveKey();
-  const iv = randomBytes(16);
-  const cipher = createCipherGCM('aes-256-gcm', key, iv);
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
   
   let encrypted = cipher.update(data, 'utf8', 'hex');
   encrypted += cipher.final('hex');
   
-  const authTag = cipher.getAuthTag();
-  
-  // Return: iv + authTag + encrypted data (all hex)
-  return iv.toString('hex') + authTag.toString('hex') + encrypted;
+  // Return: iv + encrypted data (all hex)
+  return iv.toString('hex') + encrypted;
 }
 
 function decryptData(encryptedData: string): string {
   const key = deriveKey();
   
-  // Extract IV (32 chars), auth tag (32 chars), and encrypted data
+  // Extract IV (32 chars) and encrypted data
   const iv = Buffer.from(encryptedData.slice(0, 32), 'hex');
-  const authTag = Buffer.from(encryptedData.slice(32, 64), 'hex');
-  const encrypted = encryptedData.slice(64);
+  const encrypted = encryptedData.slice(32);
   
-  const decipher = createDecipherGCM('aes-256-gcm', key, iv);
-  decipher.setAuthTag(authTag);
+  const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
   
   let decrypted = decipher.update(encrypted, 'hex', 'utf8');
   decrypted += decipher.final('utf8');
@@ -171,7 +167,7 @@ function saveHistory(): void {
 }
 
 function generateContentHash(content: string): string {
-  return createHash('sha256').update(content).digest('hex');
+  return crypto.createHash('sha256').update(content).digest('hex');
 }
 
 function createPreview(content: string, type: 'text' | 'image'): string {
@@ -197,7 +193,7 @@ async function addToHistory(type: 'text' | 'image', content: string): Promise<vo
   }
   
   const entry: ClipboardHistoryEntry = {
-    id: randomBytes(16).toString('hex'),
+    id: crypto.randomBytes(16).toString('hex'),
     timestamp: Date.now(),
     type,
     content,
@@ -376,7 +372,7 @@ async function saveClipboardImageToTemp(): Promise<string> {
     throw new Error('Rate limit exceeded');
   }
   
-  const tempFileName = `clipboard_image_${randomBytes(8).toString('hex')}.png`;
+  const tempFileName = `clipboard_image_${crypto.randomBytes(8).toString('hex')}.png`;
   const tempPath = normalize(resolve(join(tmpdir(), tempFileName)));
   
   // Validate the temp path
