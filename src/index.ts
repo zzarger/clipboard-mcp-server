@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import 'dotenv/config';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -8,10 +9,12 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { exec } from 'child_process';
 import { promisify } from 'util';
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync } from 'fs';
-import { join } from 'path';
+import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, constants } from 'fs';
+import { access } from 'fs/promises';
+import { join, resolve, normalize } from 'path';
 import { tmpdir, homedir } from 'os';
-import { createHash } from 'crypto';
+import { createHash, randomBytes, pbkdf2Sync, createCipherGCM, createDecipherGCM } from 'crypto';
+import { z } from 'zod';
 
 const execAsync = promisify(exec);
 
@@ -29,14 +32,36 @@ interface ClipboardHistory {
   maxEntries: number;
 }
 
-const HISTORY_DIR = join(homedir(), 'AppData', 'Roaming', 'clipboard-mcp-server');
+const HISTORY_DIR = normalize(resolve(join(homedir(), 'AppData', 'Roaming', 'clipboard-mcp-server')));
 const HISTORY_FILE = join(HISTORY_DIR, 'history.json');
 const MAX_HISTORY_ENTRIES = 100;
 const MONITOR_INTERVAL = 2000;
+const MAX_CONTENT_SIZE = 10 * 1024 * 1024; // 10MB limit
+const MAX_ENTRY_SIZE = 1024 * 1024; // 1MB per entry
+const RATE_LIMIT_WINDOW = 1000; // 1 second
+const MAX_OPERATIONS_PER_WINDOW = 10;
+const ENCRYPTION_MASTER_KEY = process.env.CLIPBOARD_ENCRYPTION_KEY || 'default-key-change-me';
+const SALT = 'clipboard-mcp-salt'; // In production, use a random salt per installation
 
 let clipboardHistory: ClipboardHistory = { entries: [], maxEntries: MAX_HISTORY_ENTRIES };
 let lastClipboardHash = '';
 let monitoringActive = false;
+let operationCounts: Map<number, number> = new Map();
+
+// Input validation schemas
+const ClipboardEntrySchema = z.object({
+  id: z.string(),
+  timestamp: z.number(),
+  type: z.enum(['text', 'image']),
+  content: z.string(),
+  preview: z.string(),
+  hash: z.string()
+});
+
+const ClipboardHistorySchema = z.object({
+  entries: z.array(ClipboardEntrySchema),
+  maxEntries: z.number()
+});
 
 const server = new Server(
   {
@@ -50,15 +75,80 @@ const server = new Server(
   }
 );
 
+function deriveKey(): Buffer {
+  return pbkdf2Sync(ENCRYPTION_MASTER_KEY, SALT, 100000, 32, 'sha256');
+}
+
+function encryptData(data: string): string {
+  const key = deriveKey();
+  const iv = randomBytes(16);
+  const cipher = createCipherGCM('aes-256-gcm', key, iv);
+  
+  let encrypted = cipher.update(data, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  
+  const authTag = cipher.getAuthTag();
+  
+  // Return: iv + authTag + encrypted data (all hex)
+  return iv.toString('hex') + authTag.toString('hex') + encrypted;
+}
+
+function decryptData(encryptedData: string): string {
+  const key = deriveKey();
+  
+  // Extract IV (32 chars), auth tag (32 chars), and encrypted data
+  const iv = Buffer.from(encryptedData.slice(0, 32), 'hex');
+  const authTag = Buffer.from(encryptedData.slice(32, 64), 'hex');
+  const encrypted = encryptedData.slice(64);
+  
+  const decipher = createDecipherGCM('aes-256-gcm', key, iv);
+  decipher.setAuthTag(authTag);
+  
+  let decrypted = decipher.update(encrypted, 'hex', 'utf8');
+  decrypted += decipher.final('utf8');
+  
+  return decrypted;
+}
+
+function isRateLimited(): boolean {
+  const now = Math.floor(Date.now() / RATE_LIMIT_WINDOW);
+  const currentCount = operationCounts.get(now) || 0;
+  
+  if (currentCount >= MAX_OPERATIONS_PER_WINDOW) {
+    return true;
+  }
+  
+  operationCounts.set(now, currentCount + 1);
+  
+  // Clean up old entries
+  for (const [timestamp] of operationCounts) {
+    if (timestamp < now - 5) {
+      operationCounts.delete(timestamp);
+    }
+  }
+  
+  return false;
+}
+
+function validatePath(filePath: string): boolean {
+  const normalizedPath = normalize(resolve(filePath));
+  return normalizedPath.startsWith(HISTORY_DIR) || normalizedPath.startsWith(tmpdir());
+}
+
 function loadHistory(): void {
   try {
     if (!existsSync(HISTORY_DIR)) {
-      mkdirSync(HISTORY_DIR, { recursive: true });
+      mkdirSync(HISTORY_DIR, { recursive: true, mode: 0o700 });
     }
     
     if (existsSync(HISTORY_FILE)) {
-      const data = readFileSync(HISTORY_FILE, 'utf8');
-      clipboardHistory = JSON.parse(data);
+      const encryptedData = readFileSync(HISTORY_FILE, 'utf8');
+      const decryptedData = decryptData(encryptedData);
+      const parsedData = JSON.parse(decryptedData);
+      
+      // Validate the loaded data
+      const validatedData = ClipboardHistorySchema.parse(parsedData);
+      clipboardHistory = validatedData;
     }
   } catch (error) {
     console.error('Failed to load clipboard history:', error);
@@ -69,9 +159,12 @@ function loadHistory(): void {
 function saveHistory(): void {
   try {
     if (!existsSync(HISTORY_DIR)) {
-      mkdirSync(HISTORY_DIR, { recursive: true });
+      mkdirSync(HISTORY_DIR, { recursive: true, mode: 0o700 });
     }
-    writeFileSync(HISTORY_FILE, JSON.stringify(clipboardHistory, null, 2));
+    
+    const dataToSave = JSON.stringify(clipboardHistory);
+    const encryptedData = encryptData(dataToSave);
+    writeFileSync(HISTORY_FILE, encryptedData, { mode: 0o600 });
   } catch (error) {
     console.error('Failed to save clipboard history:', error);
   }
@@ -89,6 +182,14 @@ function createPreview(content: string, type: 'text' | 'image'): string {
 }
 
 async function addToHistory(type: 'text' | 'image', content: string): Promise<void> {
+  if (isRateLimited()) {
+    throw new Error('Rate limit exceeded');
+  }
+  
+  if (content.length > MAX_ENTRY_SIZE) {
+    throw new Error(`Content too large: ${content.length} bytes (max: ${MAX_ENTRY_SIZE})`);
+  }
+  
   const hash = generateContentHash(content);
   
   if (hash === lastClipboardHash) {
@@ -96,7 +197,7 @@ async function addToHistory(type: 'text' | 'image', content: string): Promise<vo
   }
   
   const entry: ClipboardHistoryEntry = {
-    id: Date.now().toString() + Math.random().toString(36).substr(2, 9),
+    id: randomBytes(16).toString('hex'),
     timestamp: Date.now(),
     type,
     content,
@@ -104,10 +205,22 @@ async function addToHistory(type: 'text' | 'image', content: string): Promise<vo
     hash
   };
   
+  // Validate entry before adding
+  ClipboardEntrySchema.parse(entry);
+  
   clipboardHistory.entries.unshift(entry);
   
   if (clipboardHistory.entries.length > clipboardHistory.maxEntries) {
     clipboardHistory.entries = clipboardHistory.entries.slice(0, clipboardHistory.maxEntries);
+  }
+  
+  // Check total size
+  const totalSize = JSON.stringify(clipboardHistory).length;
+  if (totalSize > MAX_CONTENT_SIZE) {
+    // Remove oldest entries until under limit
+    while (JSON.stringify(clipboardHistory).length > MAX_CONTENT_SIZE && clipboardHistory.entries.length > 1) {
+      clipboardHistory.entries.pop();
+    }
   }
   
   lastClipboardHash = hash;
@@ -244,8 +357,14 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 });
 
 async function checkClipboardForImage(): Promise<boolean> {
+  if (isRateLimited()) {
+    return false;
+  }
+  
   try {
-    const { stdout } = await execAsync('powershell -command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::ContainsImage()"');
+    const powershellScript = 'Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::ContainsImage()';
+    const encodedCommand = Buffer.from(powershellScript, 'utf16le').toString('base64');
+    const { stdout } = await execAsync(`powershell -EncodedCommand ${encodedCommand}`);
     return stdout.trim() === 'True';
   } catch {
     return false;
@@ -253,9 +372,38 @@ async function checkClipboardForImage(): Promise<boolean> {
 }
 
 async function saveClipboardImageToTemp(): Promise<string> {
-  const tempPath = join(tmpdir(), `clipboard_image_${Date.now()}.png`);
-  const escapedPath = tempPath.replace(/\\/g, '\\\\');
-  const powershellCommand = `powershell -command "Add-Type -AssemblyName System.Drawing; Add-Type -AssemblyName System.Windows.Forms; try { \\$img = [System.Windows.Forms.Clipboard]::GetImage(); if (\\$img -ne \\$null) { \\$img.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Png); \\$img.Dispose(); Write-Output 'Success' } else { Write-Output 'No image found' } } catch { Write-Output \\$_.Exception.Message }"`;
+  if (isRateLimited()) {
+    throw new Error('Rate limit exceeded');
+  }
+  
+  const tempFileName = `clipboard_image_${randomBytes(8).toString('hex')}.png`;
+  const tempPath = normalize(resolve(join(tmpdir(), tempFileName)));
+  
+  // Validate the temp path
+  if (!validatePath(tempPath)) {
+    throw new Error('Invalid temp path');
+  }
+  
+  // Use -EncodedCommand to avoid injection
+  const powershellScript = `
+    Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms
+    try {
+      $img = [System.Windows.Forms.Clipboard]::GetImage()
+      if ($img -ne $null) {
+        $img.Save('${tempPath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
+        $img.Dispose()
+        Write-Output 'Success'
+      } else {
+        Write-Output 'No image found'
+      }
+    } catch {
+      Write-Output $_.Exception.Message
+    }
+  `;
+  
+  const encodedCommand = Buffer.from(powershellScript, 'utf16le').toString('base64');
+  const powershellCommand = `powershell -EncodedCommand ${encodedCommand}`;
   
   const { stdout, stderr } = await execAsync(powershellCommand);
   if (stderr) {
@@ -264,12 +412,36 @@ async function saveClipboardImageToTemp(): Promise<string> {
   if (stdout.trim() !== 'Success') {
     throw new Error(`Image save failed: ${stdout}`);
   }
+  
+  // Verify file was created and is reasonable size
+  try {
+    await access(tempPath, constants.R_OK);
+    const stats = await import('fs').then(fs => fs.promises.stat(tempPath));
+    if (stats.size > MAX_ENTRY_SIZE) {
+      unlinkSync(tempPath);
+      throw new Error('Image too large');
+    }
+  } catch (error) {
+    throw new Error(`Failed to verify temp file: ${error}`);
+  }
+  
   return tempPath;
 }
 
 async function readClipboardText(): Promise<string> {
+  if (isRateLimited()) {
+    throw new Error('Rate limit exceeded');
+  }
+  
   try {
-    const { stdout } = await execAsync('powershell -command "Get-Clipboard"');
+    const powershellScript = 'Get-Clipboard';
+    const encodedCommand = Buffer.from(powershellScript, 'utf16le').toString('base64');
+    const { stdout } = await execAsync(`powershell -EncodedCommand ${encodedCommand}`);
+    
+    if (stdout.length > MAX_ENTRY_SIZE) {
+      throw new Error(`Clipboard content too large: ${stdout.length} bytes`);
+    }
+    
     return stdout;
   } catch (error) {
     throw new Error(`Failed to read clipboard: ${error instanceof Error ? error.message : String(error)}`);
@@ -277,9 +449,20 @@ async function readClipboardText(): Promise<string> {
 }
 
 async function writeClipboardText(text: string): Promise<void> {
+  if (isRateLimited()) {
+    throw new Error('Rate limit exceeded');
+  }
+  
+  if (text.length > MAX_ENTRY_SIZE) {
+    throw new Error(`Text too large: ${text.length} bytes (max: ${MAX_ENTRY_SIZE})`);
+  }
+  
   try {
-    const escapedText = text.replace(/'/g, "''").replace(/"/g, '""');
-    await execAsync(`powershell -command "Set-Clipboard -Value '${escapedText}'"`);
+    const powershellScript = `Set-Clipboard -Value @'
+${text}
+'@`;
+    const encodedCommand = Buffer.from(powershellScript, 'utf16le').toString('base64');
+    await execAsync(`powershell -EncodedCommand ${encodedCommand}`);
   } catch (error) {
     throw new Error(`Failed to write clipboard: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -489,6 +672,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 });
 
 async function runServer() {
+  // Security warning for default key
+  if (ENCRYPTION_MASTER_KEY === 'default-key-change-me') {
+    console.error('WARNING: Using default encryption key! Set CLIPBOARD_ENCRYPTION_KEY environment variable for security.');
+  }
+  
   loadHistory();
   const transport = new StdioServerTransport();
   await server.connect(transport);
