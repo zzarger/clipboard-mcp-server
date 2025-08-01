@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "clipboard": {
+      "command": "node",
+      "args": ["C:\\Users\\zainz\\coding\\clipboard-mcp-server\\dist\\index.js"],
+      "env": {}
+    }
+  }
+}
